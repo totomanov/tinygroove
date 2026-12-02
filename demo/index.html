@@ -399,6 +399,20 @@ async function boot(){
   newPack();
 }
 
+// 4th-order Butterworth high-pass (24 dB/oct, maximally flat passband): strips sub-20 Hz
+// STFT-decoder artifacts and DC drift before peak normalisation so kicks keep full mix headroom.
+function cleanSub(y, sr, fc=25){
+  const w0=2*Math.PI*fc/sr, c=Math.cos(w0), s=Math.sin(w0);
+  const stage=Q=>{ const a=s/(2*Q), a0=1+a; return [(1+c)/2/a0, -(1+c)/a0, (1+c)/2/a0, -2*c/a0, (1-a)/a0]; };
+  const [b0,b1,b2,a1,a2]=stage(.5/Math.cos(Math.PI/8)), [c0,c1,c2,d1,d2]=stage(.5/Math.cos(3*Math.PI/8));
+  let z1=0, z2=0, w1=0, w2=0;
+  for(let i=0;i<y.length;i++){
+    const x=y[i], o1=b0*x+z1; z1=b1*x-a1*o1+z2; z2=b2*x-a2*o1;
+    const o2=c0*o1+w1; w1=c1*o1-d1*o2+w2; w2=c2*o1-d2*o2;
+    y[i]=o2;
+  }
+}
+
 async function sample(list, onStep){
   // One step: noise goes in with the request, and the generator answers with where to move it. The result is the
   // sound code (meta.tokens x D numbers) plus one last token whose first number is the sound's length.
@@ -423,8 +437,10 @@ async function sample(list, onStep){
   const w = (await dec.run({ z:new ort.Tensor("float32",z,[B,T,D]), frames:new ort.Tensor("float32",frames,[B]) })).wave.data;
   onStep && onStep(1);
   list.forEach((p,b)=>{
-    const y=new Float32Array(N); let peak=1e-6;
-    for(let i=0;i<N;i++){ y[i]=w[b*N+i]; if(!isFinite(y[i])) y[i]=0; peak=Math.max(peak,Math.abs(y[i])); }
+    const y=new Float32Array(N);
+    for(let i=0;i<N;i++){ const s=w[b*N+i]; y[i]=isFinite(s)?s:0; }
+    cleanSub(y, meta.sr);
+    let peak=1e-6; for(let i=0;i<N;i++) peak=Math.max(peak,Math.abs(y[i]));
     const fade=441; for(let i=0;i<N;i++){ y[i]*=.89/peak; if(i>=N-fade) y[i]*=(N-i)/fade; }
     p.wave=y; p.buf=new AudioBuffer({length:N,sampleRate:meta.sr}); p.buf.copyToChannel(y,0);
   });
